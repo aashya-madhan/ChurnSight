@@ -59,12 +59,14 @@ async def get_current_user(
 
 
 async def get_current_active_user(current_user=Depends(get_current_user)):
+    # Blocks deactivated accounts; active users proceed.
     if not current_user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
     return current_user
 
 
 async def get_admin_user(current_user=Depends(get_current_active_user)):
+    # Blocks non-admin users from admin-only endpoints with a 403.
     if not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Not enough permissions")
     return current_user
