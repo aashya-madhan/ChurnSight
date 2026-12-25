@@ -1,75 +1,116 @@
 import { useState } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { register } from '../services/api'
-import toast from 'react-hot-toast'
-import { TrendingDown } from 'lucide-react'
+import PasswordField from '../components/PasswordField'
+import { describeApiError } from '../lib/format'
+import { AuthShell } from './Login'
+
+const empty = { email: '', username: '', password: '', full_name: '' }
 
 export default function Register() {
   const navigate = useNavigate()
-  const [form, setForm] = useState({
-    email: '', username: '', password: '', full_name: '',
-  })
+  const [form, setForm] = useState(empty)
+  const [errors, setErrors] = useState({})
+  const [formError, setFormError] = useState(null)
   const [loading, setLoading] = useState(false)
 
-  async function handleSubmit(e) {
-    e.preventDefault()
+  function update(key, value) {
+    setForm((current) => ({ ...current, [key]: value }))
+  }
+
+  function validate() {
+    const next = {}
+    if (form.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
+      next.email = 'Enter an email address with a name and domain.'
+    }
+    if (!form.email.trim()) next.email = 'Enter an email address.'
+    if (form.username.trim().length < 3) next.username = 'Username must be at least 3 characters.'
+    if (form.password.length < 6) next.password = 'Password must be at least 6 characters.'
+    return next
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault()
+    if (loading) return
+    const next = validate()
+    setErrors(next)
+    if (Object.keys(next).length > 0) return
     setLoading(true)
+    setFormError(null)
     try {
-      await register(form)
-      toast.success('Account created! Please sign in.')
+      await register({
+        email: form.email.trim(),
+        username: form.username.trim(),
+        password: form.password,
+        full_name: form.full_name.trim() || null,
+      })
       navigate('/login')
     } catch (err) {
-      toast.error(err.response?.data?.detail ?? 'Registration failed')
+      setFormError(describeApiError(err, 'The account could not be created.'))
     } finally {
       setLoading(false)
     }
   }
 
-  const field = (key, label, type = 'text', placeholder = '') => (
-    <div>
-      <label className="block text-sm text-gray-400 mb-1" htmlFor={key}>
-        {label}
-      </label>
-      <input
-        id={key}
-        type={type}
-        className="input"
-        placeholder={placeholder}
-        value={form[key]}
-        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-        required={key !== 'full_name'}
-        autoComplete={type === 'password' ? 'new-password' : key}
-      />
-    </div>
-  )
-
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-950 px-4">
-      <div className="w-full max-w-sm">
-        <div className="flex items-center justify-center gap-2 mb-8">
-          <TrendingDown className="text-brand-500" size={32} />
-          <h1 className="text-3xl font-bold text-white">ChurnSight</h1>
+    <AuthShell
+      title="Create an account"
+      footer={(
+        <>
+          Already registered? <Link to="/login" className="text-plum font-medium">Sign in</Link>
+        </>
+      )}
+    >
+      <form onSubmit={handleSubmit} className="space-y-5" noValidate>
+        <div>
+          <label className="label" htmlFor="full_name">Full name</label>
+          <input
+            id="full_name"
+            className="input"
+            autoComplete="name"
+            value={form.full_name}
+            onChange={(event) => update('full_name', event.target.value)}
+          />
+          <p className="mt-1 text-xs text-ink-soft">Optional.</p>
         </div>
-
-        <div className="card">
-          <h2 className="text-lg font-semibold text-white mb-6">Create an account</h2>
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {field('full_name', 'Full name (optional)', 'text', 'Jane Doe')}
-            {field('email', 'Email', 'email', 'jane@example.com')}
-            {field('username', 'Username', 'text', 'jane_doe')}
-            {field('password', 'Password', 'password', '••••••••')}
-            <button type="submit" className="btn-primary w-full" disabled={loading}>
-              {loading ? 'Creating account…' : 'Create account'}
-            </button>
-          </form>
-          <p className="text-sm text-gray-500 text-center mt-4">
-            Already have an account?{' '}
-            <Link to="/login" className="text-brand-500 hover:underline">
-              Sign in
-            </Link>
-          </p>
+        <div>
+          <label className="label" htmlFor="email">Email</label>
+          <input
+            id="email"
+            type="email"
+            className="input"
+            autoComplete="email"
+            value={form.email}
+            onChange={(event) => update('email', event.target.value)}
+            aria-invalid={Boolean(errors.email)}
+          />
+          {errors.email && <p className="mt-1 text-xs text-danger" role="alert">{errors.email}</p>}
         </div>
-      </div>
-    </div>
+        <div>
+          <label className="label" htmlFor="username">Username</label>
+          <input
+            id="username"
+            className="input"
+            autoComplete="username"
+            value={form.username}
+            onChange={(event) => update('username', event.target.value)}
+            aria-invalid={Boolean(errors.username)}
+          />
+          {errors.username && <p className="mt-1 text-xs text-danger" role="alert">{errors.username}</p>}
+        </div>
+        <PasswordField
+          id="password"
+          label="Password"
+          autoComplete="new-password"
+          value={form.password}
+          onChange={(event) => update('password', event.target.value)}
+          error={errors.password}
+        />
+        {formError && <p className="text-sm text-danger" role="alert">{formError}</p>}
+        <button type="submit" className="btn-primary w-full" disabled={loading}>
+          {loading ? 'Creating account…' : 'Create account'}
+        </button>
+      </form>
+    </AuthShell>
   )
 }

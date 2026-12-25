@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional, List
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 from app.models import SubscriptionStatus, SubscriptionPlan
 
@@ -73,6 +73,12 @@ class SubscriptionOut(BaseModel):
     auto_renew: bool
     created_at: datetime
 
+    @model_validator(mode="after")
+    def normalize_cancelled_renewal(self):
+        if self.status == SubscriptionStatus.cancelled:
+            self.auto_renew = False
+        return self
+
     class Config:
         from_attributes = True
 
@@ -109,10 +115,20 @@ class EngagementEventOut(BaseModel):
 # ── Churn Prediction ──────────────────────────────────────────────────────────
 
 class ChurnPredictionOut(BaseModel):
+    # Existing fields — do not remove; frontend depends on all four.
     user_id: int
     churn_probability: float
     risk_level: str
     predicted_at: datetime
+
+    # New fields added in Phase 1 — all optional for backward compatibility.
+    assessment_eligible: Optional[bool] = None
+    scoring_method: Optional[str] = None
+    assessed_at: Optional[datetime] = None
+    is_cancelled: Optional[bool] = None
+    has_subscription: Optional[bool] = None
+    risk_factors: Optional[list] = None
+    retention_recommendations: Optional[list] = None
 
     class Config:
         from_attributes = True
@@ -135,10 +151,16 @@ class ChurnOverviewStats(BaseModel):
     total_users: int
     active_subscriptions: int
     cancelled_subscriptions: int
+    # Legacy field — kept for backward compatibility. Same calculation as cancellation_share_percent.
     churn_rate_percent: float
+    # cancellation_share_percent: cancelled / (active + cancelled) * 100
+    # This is a cancellation share, not a period-based churn rate.
+    cancellation_share_percent: float
     high_risk_users: int
     medium_risk_users: int
     low_risk_users: int
+    # Users with active subscriptions but no ChurnPrediction record yet.
+    unassessed_users: int
 
 
 class PlanDistribution(BaseModel):

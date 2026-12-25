@@ -12,6 +12,12 @@ from app.security import get_current_active_user, get_admin_user
 router = APIRouter(prefix="/api/subscriptions", tags=["subscriptions"])
 
 
+def mark_cancelled(sub: Subscription) -> None:
+    sub.status = SubscriptionStatus.cancelled
+    sub.cancelled_at = sub.cancelled_at or datetime.utcnow()
+    sub.auto_renew = False
+
+
 @router.post("/", response_model=SubscriptionOut, status_code=status.HTTP_201_CREATED)
 async def create_subscription(
     data: SubscriptionCreate,
@@ -22,13 +28,11 @@ async def create_subscription(
     result = await db.execute(
         select(Subscription).where(
             Subscription.user_id == current_user.id,
-            Subscription.status == SubscriptionStatus.active,
+            Subscription.status.in_([SubscriptionStatus.active, SubscriptionStatus.trial]),
         )
     )
-    existing = result.scalar_one_or_none()
-    if existing:
-        existing.status = SubscriptionStatus.cancelled
-        existing.cancelled_at = datetime.utcnow()
+    for existing in result.scalars():
+        mark_cancelled(existing)
 
     status_val = SubscriptionStatus.trial if data.trial_end_date else SubscriptionStatus.active
     subscription = Subscription(
@@ -76,8 +80,8 @@ async def update_subscription(
     for field, value in update_data.model_dump(exclude_none=True).items():
         setattr(sub, field, value)
 
-    if update_data.status == SubscriptionStatus.cancelled and not sub.cancelled_at:
-        sub.cancelled_at = datetime.utcnow()
+    if sub.status == SubscriptionStatus.cancelled:
+        mark_cancelled(sub)
 
     await db.flush()
     await db.refresh(sub)
@@ -101,9 +105,9 @@ async def cancel_subscription(
     if not sub:
         raise HTTPException(status_code=404, detail="Subscription not found")
 
-    sub.status = SubscriptionStatus.cancelled
-    sub.cancelled_at = datetime.utcnow()
-    sub.cancellation_reason = reason or None
+    mark_cancelled(sub)
+    if reason:
+        sub.cancellation_reason = reason
     await db.flush()
     await db.refresh(sub)
     return sub
@@ -117,7 +121,7 @@ async def list_all_subscriptions(
     _admin: User = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(Subscription).offset(skip).limit(limit)
+    query = select(Subscription).order_by(Subscription.id).offset(skip).limit(limit)
     if status_filter:
         query = query.where(Subscription.status == status_filter)
     result = await db.execute(query)

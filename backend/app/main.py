@@ -23,6 +23,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# CORS is intentionally restricted to local development origins.
+# For production deployments, configure allowed origins via an environment variable
+# and replace the list below (e.g. read from settings.allowed_origins).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost:3000"],

@@ -1,161 +1,247 @@
 import { useEffect, useState } from 'react'
-import { mySubscriptions, createSubscription, cancelSubscription } from '../services/api'
-import toast from 'react-hot-toast'
-import { CreditCard, CheckCircle, XCircle } from 'lucide-react'
+import { cancelSubscription, createSubscription, mySubscriptions } from '../services/api'
+import PageHeader from '../components/PageHeader'
+import { EmptyBlock, ErrorBlock, LoadingBlock } from '../components/Feedback'
+import { capitalize, describeApiError, formatDate, formatMoney } from '../lib/format'
 
 const PLANS = [
-  { id: 'free',     label: 'Free',     price: 0,     features: ['5 hours/month', 'SD quality', 'Ads'] },
-  { id: 'basic',    label: 'Basic',    price: 7.99,  features: ['40 hours/month', 'HD quality', 'No ads'] },
+  { id: 'free', label: 'Free', price: 0, features: ['5 hours/month', 'SD quality', 'Ads'] },
+  { id: 'basic', label: 'Basic', price: 7.99, features: ['40 hours/month', 'HD quality', 'No ads'] },
   { id: 'standard', label: 'Standard', price: 13.99, features: ['Unlimited hours', 'Full HD', 'Downloads'] },
-  { id: 'premium',  label: 'Premium',  price: 19.99, features: ['Unlimited hours', '4K Ultra HD', '4 screens'] },
+  { id: 'premium', label: 'Premium', price: 19.99, features: ['Unlimited hours', '4K Ultra HD', '4 screens'] },
 ]
 
 export default function Subscription() {
   const [subs, setSubs] = useState([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
   const [subscribing, setSubscribing] = useState(null)
+  const [actionError, setActionError] = useState(null)
+  const [confirming, setConfirming] = useState(null)
+  const [reason, setReason] = useState('')
+  const [cancelling, setCancelling] = useState(false)
 
   useEffect(() => {
-    mySubscriptions()
-      .then((res) => setSubs(res.data))
-      .catch(() => toast.error('Failed to load subscriptions'))
-      .finally(() => setLoading(false))
+    load()
   }, [])
 
-  const activeSub = subs.find((s) => s.status === 'active')
+  useEffect(() => {
+    if (!confirming) return undefined
+    function onKey(event) {
+      if (event.key === 'Escape' && !cancelling) setConfirming(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [confirming, cancelling])
+
+  function load() {
+    setLoading(true)
+    setError(null)
+    mySubscriptions()
+      .then((res) => setSubs(Array.isArray(res.data) ? res.data : []))
+      .catch((err) => setError(describeApiError(err, 'Subscriptions could not be loaded.')))
+      .finally(() => setLoading(false))
+  }
+
+  const current = subs.find((sub) => sub.status === 'active')
+    || subs.find((sub) => sub.status === 'trial')
+    || null
 
   async function handleSubscribe(plan) {
+    if (subscribing) return
     setSubscribing(plan.id)
+    setActionError(null)
     try {
-      const res = await createSubscription({
+      await createSubscription({
         plan: plan.id,
         monthly_price: plan.price,
         auto_renew: true,
       })
-      setSubs([res.data, ...subs.filter((s) => s.status !== 'active')])
-      toast.success(`Subscribed to ${plan.label}!`)
+      load()
     } catch (err) {
-      toast.error(err.response?.data?.detail ?? 'Subscription failed')
+      setActionError(describeApiError(err, 'The plan could not be saved.'))
     } finally {
       setSubscribing(null)
     }
   }
 
-  async function handleCancel(subId) {
-    if (!window.confirm('Cancel your subscription?')) return
+  async function handleCancel() {
+    if (!confirming || cancelling) return
+    setCancelling(true)
+    setActionError(null)
     try {
-      const res = await cancelSubscription(subId, 'User requested')
-      setSubs(subs.map((s) => (s.id === subId ? res.data : s)))
-      toast.success('Subscription cancelled')
-    } catch {
-      toast.error('Cancel failed')
+      const res = await cancelSubscription(confirming.id, reason.trim())
+      setSubs((existing) => existing.map((sub) => (sub.id === confirming.id ? res.data : sub)))
+      setConfirming(null)
+      setReason('')
+    } catch (err) {
+      setActionError(describeApiError(err, 'The subscription could not be cancelled.'))
+    } finally {
+      setCancelling(false)
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-500" />
-      </div>
-    )
-  }
+  const history = subs.filter((sub) => sub.id !== current?.id)
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-          <CreditCard className="text-brand-500" size={24} />
-          Subscription
-        </h1>
-        <p className="text-gray-400 mt-1">Manage your plan</p>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow="Billing record"
+        title="Subscription"
+        description="Plan, price, and dates stored for this account. Choosing a plan records it here. This workspace does not process a payment."
+      />
 
-      {/* Active subscription */}
-      {activeSub && (
-        <div className="card border-brand-600 bg-brand-900/20">
-          <div className="flex items-start justify-between">
-            <div>
-              <p className="text-xs text-brand-400 uppercase font-semibold tracking-wider">Current Plan</p>
-              <p className="text-2xl font-bold text-white capitalize mt-1">{activeSub.plan}</p>
-              <p className="text-gray-400 text-sm mt-1">
-                ${activeSub.monthly_price.toFixed(2)}/month • Auto-renew:{' '}
-                {activeSub.auto_renew ? 'On' : 'Off'}
-              </p>
-            </div>
-            <button
-              className="btn-secondary text-sm text-red-400 hover:text-red-300"
-              onClick={() => handleCancel(activeSub.id)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
+      {actionError && <ErrorBlock message={actionError} />}
+      {loading && <LoadingBlock label="Loading subscriptions" />}
+      {error && <ErrorBlock message={error} onRetry={load} />}
 
-      {/* Plan cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {PLANS.map((plan) => {
-          const isActive = activeSub?.plan === plan.id
-          return (
-            <div
-              key={plan.id}
-              className={`card flex flex-col gap-4 transition-all ${
-                isActive ? 'border-brand-600 ring-1 ring-brand-500' : ''
-              }`}
-            >
-              <div>
-                <p className="font-bold text-white text-lg">{plan.label}</p>
-                <p className="text-brand-400 text-2xl font-bold mt-1">
-                  {plan.price === 0 ? 'Free' : `$${plan.price.toFixed(2)}`}
-                  {plan.price > 0 && <span className="text-sm text-gray-500 font-normal">/mo</span>}
-                </p>
-              </div>
-              <ul className="space-y-2 flex-1">
-                {plan.features.map((f) => (
-                  <li key={f} className="flex items-center gap-2 text-sm text-gray-300">
-                    <CheckCircle size={14} className="text-green-500 shrink-0" />
-                    {f}
-                  </li>
-                ))}
-              </ul>
-              {isActive ? (
-                <span className="text-center text-sm font-medium text-brand-400">Current plan</span>
-              ) : (
-                <button
-                  className="btn-primary text-sm"
-                  disabled={subscribing === plan.id}
-                  onClick={() => handleSubscribe(plan)}
-                >
-                  {subscribing === plan.id ? 'Processing…' : 'Select'}
+      {!loading && !error && (
+        <>
+          <section className="workspace-panel space-y-3">
+            <h2 className="section-title">Current subscription</h2>
+            {!current && (
+              <p className="text-sm text-ink">No active or trial subscription is on record. Choose a plan below to get started.</p>
+            )}
+            {current && (
+              <>
+                <dl className="grid grid-cols-2 md:grid-cols-3 gap-3 text-sm">
+                  <div>
+                    <dt className="text-ink-soft">Status</dt>
+                    <dd className="font-medium capitalize">{current.status}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-soft">Plan</dt>
+                    <dd className="font-medium capitalize">{current.plan}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-soft">Price</dt>
+                    <dd>{formatMoney(current.monthly_price) ? `${formatMoney(current.monthly_price)} / month` : 'Unavailable'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-soft">Started</dt>
+                    <dd>{formatDate(current.start_date) ?? 'Unavailable'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-soft">Renews automatically</dt>
+                    <dd>{current.auto_renew == null ? 'Unavailable' : current.auto_renew ? 'Yes' : 'No'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-soft">Trial end</dt>
+                    <dd>{formatDate(current.trial_end_date) ?? 'Not set'}</dd>
+                  </div>
+                </dl>
+                <button type="button" className="btn-danger" onClick={() => { setReason(''); setConfirming(current) }}>
+                  Cancel subscription
                 </button>
+              </>
+            )}
+          </section>
+
+          <section className="space-y-3">
+            <div>
+              <h2 className="section-title">Plans</h2>
+              {current && (
+                <p className="text-sm text-ink-soft mt-1">
+                  Selecting a different plan cancels the current active subscription in this workspace, then stores the new one.
+                </p>
               )}
             </div>
-          )
-        })}
-      </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              {PLANS.map((plan) => {
+                const selected = current?.plan === plan.id && (current.status === 'active' || current.status === 'trial')
+                return (
+                  <article key={plan.id} className={`workspace-panel flex flex-col gap-3 ${selected ? 'border-plum' : ''}`}>
+                    <div>
+                      <h3 className="font-semibold text-ink">{plan.label}</h3>
+                      <p className="mt-2 text-2xl font-semibold tracking-tight text-plum">
+                        {plan.price === 0 ? 'Free' : formatMoney(plan.price)}
+                        {plan.price > 0 && <span className="text-xs font-normal text-ink-soft"> / month</span>}
+                      </p>
+                    </div>
+                    <ul className="text-sm text-ink-soft space-y-1 flex-1">
+                      {plan.features.map((feature) => <li key={feature}>{feature}</li>)}
+                    </ul>
+                    {selected ? (
+                      <p className="text-sm font-medium text-plum">Current plan</p>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={Boolean(subscribing)}
+                        onClick={() => handleSubscribe(plan)}
+                      >
+                        {subscribing === plan.id ? 'Saving plan…' : current ? `Switch to ${plan.label}` : `Start ${plan.label}`}
+                      </button>
+                    )}
+                  </article>
+                )
+              })}
+            </div>
+          </section>
 
-      {/* History */}
-      {subs.filter((s) => s.status !== 'active').length > 0 && (
-        <div className="card">
-          <h2 className="font-semibold text-white mb-4">Past Subscriptions</h2>
-          <div className="space-y-3">
-            {subs
-              .filter((s) => s.status !== 'active')
-              .map((s) => (
-                <div key={s.id} className="flex items-center justify-between text-sm py-2 border-b border-gray-800 last:border-0">
-                  <div>
-                    <span className="text-white capitalize">{s.plan}</span>
-                    <span className="text-gray-500 ml-3">
-                      {new Date(s.start_date).toLocaleDateString()} →{' '}
-                      {s.cancelled_at ? new Date(s.cancelled_at).toLocaleDateString() : '—'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 text-red-400">
-                    <XCircle size={14} />
-                    <span className="capitalize">{s.status}</span>
-                  </div>
-                </div>
-              ))}
+          <section className="space-y-3">
+            <h2 className="section-title">History</h2>
+            {history.length === 0 ? (
+              <EmptyBlock title="No earlier subscriptions" detail="Cancelled and previous plans will be listed here." />
+            ) : (
+              <div className="surface table-wrap">
+                <table className="data-table min-w-[640px]">
+                  <thead>
+                    <tr>
+                      <th scope="col">Plan</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Started</th>
+                      <th scope="col">Ended</th>
+                      <th scope="col">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map((sub) => (
+                      <tr key={sub.id}>
+                        <td className="capitalize">{sub.plan}</td>
+                        <td>{capitalize(sub.status)}</td>
+                        <td>{formatDate(sub.start_date) ?? 'Unavailable'}</td>
+                        <td>{formatDate(sub.cancelled_at || sub.end_date) ?? 'Not set'}</td>
+                        <td>{sub.cancellation_reason || 'None recorded'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {confirming && (
+        <div className="fixed inset-0 z-30 bg-ink/40 flex items-end sm:items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cancel-title"
+            className="surface w-full max-w-md p-4 space-y-3"
+          >
+            <h2 id="cancel-title" className="section-title">Cancel this subscription?</h2>
+            <p className="text-sm text-ink-soft">
+              This marks the {confirming.plan} plan as cancelled. The change is stored immediately and is not a payment refund, because no payment is processed here.
+            </p>
+            <div>
+              <label className="label" htmlFor="cancel-reason">Reason, optional</label>
+              <input
+                id="cancel-reason"
+                className="input"
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-secondary" onClick={() => setConfirming(null)} disabled={cancelling}>
+                Keep subscription
+              </button>
+              <button type="button" className="btn-danger" onClick={handleCancel} disabled={cancelling}>
+                {cancelling ? 'Cancelling…' : 'Cancel subscription'}
+              </button>
+            </div>
           </div>
         </div>
       )}

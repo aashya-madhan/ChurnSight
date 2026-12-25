@@ -1,170 +1,239 @@
-import { useEffect, useState } from 'react'
-import { myEvents, logEvent } from '../services/api'
-import toast from 'react-hot-toast'
-import { Activity, Plus } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { logEvent, myEngagementSummary, myEvents } from '../services/api'
+import PageHeader from '../components/PageHeader'
+import { EmptyBlock, ErrorBlock, LoadingBlock } from '../components/Feedback'
+import { describeApiError, formatDateTime, formatDuration } from '../lib/format'
 
-const EVENT_TYPES = ['watch', 'search', 'login', 'skip', 'like', 'pause', 'resume']
+const EVENT_TYPES = [
+  { id: 'watch', label: 'Watch' },
+  { id: 'search', label: 'Search' },
+  { id: 'login', label: 'Sign-in' },
+  { id: 'skip', label: 'Skip' },
+  { id: 'like', label: 'Like' },
+  { id: 'pause', label: 'Pause' },
+  { id: 'resume', label: 'Resume' },
+]
 const GENRES = ['Action', 'Comedy', 'Drama', 'Thriller', 'Documentary', 'Sci-Fi', 'Horror', 'Romance']
 const DEVICES = ['desktop', 'mobile', 'tablet', 'tv']
 
+const emptyForm = {
+  event_type: 'watch',
+  content_title: '',
+  content_genre: 'Action',
+  duration_seconds: '',
+  device_type: 'desktop',
+}
+
+function eventLabel(type) {
+  return EVENT_TYPES.find((item) => item.id === type)?.label || type || 'Unknown event'
+}
+
 export default function Engagement() {
   const [events, setEvents] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [eventsState, setEventsState] = useState('loading')
+  const [eventsError, setEventsError] = useState(null)
+  const [summary, setSummary] = useState(null)
+  const [summaryError, setSummaryError] = useState(null)
   const [showForm, setShowForm] = useState(false)
-  const [form, setForm] = useState({
-    event_type: 'watch',
-    content_title: '',
-    content_genre: 'Action',
-    duration_seconds: '',
-    device_type: 'desktop',
-  })
+  const [form, setForm] = useState(emptyForm)
+  const [formError, setFormError] = useState(null)
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
-    myEvents({ limit: 50 })
-      .then((res) => setEvents(res.data))
-      .catch(() => toast.error('Failed to load events'))
-      .finally(() => setLoading(false))
+    loadEvents()
+    loadSummary()
   }, [])
 
-  async function handleLog(e) {
-    e.preventDefault()
+  function loadEvents() {
+    setEventsState('loading')
+    setEventsError(null)
+    myEvents({ limit: 50 })
+      .then((res) => {
+        setEvents(Array.isArray(res.data) ? res.data : [])
+        setEventsState('ready')
+      })
+      .catch((err) => {
+        setEventsError(describeApiError(err, 'Activity could not be loaded.'))
+        setEventsState('error')
+      })
+  }
+
+  function loadSummary() {
+    setSummaryError(null)
+    myEngagementSummary()
+      .then((res) => setSummary(res.data))
+      .catch((err) => setSummaryError(describeApiError(err, 'The engagement summary could not be loaded.')))
+  }
+
+  async function handleLog(event) {
+    event.preventDefault()
+    if (saving) return
+    const durationText = form.duration_seconds.trim()
+    if (durationText && (!/^\d+$/.test(durationText) || Number(durationText) < 0)) {
+      setFormError('Duration must be a whole number of seconds, or left blank.')
+      return
+    }
+    setFormError(null)
+    setSaving(true)
     try {
       const payload = {
-        ...form,
-        duration_seconds: form.duration_seconds ? parseInt(form.duration_seconds) : null,
-        content_id: form.content_title?.toLowerCase().replace(/\s+/g, '-') || null,
+        event_type: form.event_type,
+        content_title: form.content_title.trim() || null,
+        content_genre: form.content_genre || null,
+        device_type: form.device_type || null,
+        duration_seconds: durationText ? Number(durationText) : null,
+        content_id: form.content_title.trim()
+          ? form.content_title.trim().toLowerCase().replace(/\s+/g, '-')
+          : null,
       }
       const res = await logEvent(payload)
-      setEvents([res.data, ...events])
-      toast.success('Event logged')
+      setEvents((current) => [res.data, ...current])
       setShowForm(false)
-      setForm({ event_type: 'watch', content_title: '', content_genre: 'Action', duration_seconds: '', device_type: 'desktop' })
-    } catch {
-      toast.error('Failed to log event')
+      setForm(emptyForm)
+      loadSummary()
+    } catch (err) {
+      setFormError(describeApiError(err, 'The event could not be saved.'))
+    } finally {
+      setSaving(false)
     }
   }
 
+  const mix = useMemo(() => {
+    const counts = new Map()
+    events.forEach((item) => {
+      const key = item.event_type || 'unknown'
+      counts.set(key, (counts.get(key) || 0) + 1)
+    })
+    return [...counts.entries()].map(([type, count]) => ({ type: eventLabel(type), count }))
+  }, [events])
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-            <Activity className="text-brand-500" size={24} />
-            Engagement History
-          </h1>
-          <p className="text-gray-400 mt-1">Your recent activity on the platform</p>
-        </div>
-        <button className="btn-primary flex items-center gap-2" onClick={() => setShowForm(!showForm)}>
-          <Plus size={16} />
-          Log Event
-        </button>
-      </div>
+      <PageHeader
+        eyebrow="Activity"
+        title="Engagement log"
+        description="Events you have recorded, with watch duration only where an event includes one."
+        actions={(
+          <button type="button" className="btn-primary" onClick={() => setShowForm((open) => !open)} aria-expanded={showForm} aria-controls={showForm ? 'log-event' : undefined}>
+            {showForm ? 'Close form' : 'Log event'}
+          </button>
+        )}
+      />
 
-      {/* Quick log form */}
-      {showForm && (
-        <div className="card">
-          <h2 className="font-semibold text-white mb-4">Log New Event</h2>
-          <form onSubmit={handleLog} className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm text-gray-400 mb-1">Event Type</label>
-              <select
-                className="input"
-                value={form.event_type}
-                onChange={(e) => setForm({ ...form, event_type: e.target.value })}
-              >
-                {EVENT_TYPES.map((t) => (
-                  <option key={t} value={t}>{t}</option>
-                ))}
-              </select>
+      {summaryError && <ErrorBlock message={summaryError} onRetry={loadSummary} />}
+      {summary && (
+        <dl className="surface grid grid-cols-2 md:grid-cols-4">
+          {[
+            ['Watch time', formatDuration(summary.total_watch_time_seconds) ?? 'Unavailable'],
+            ['Events', summary.total_events == null ? 'Unavailable' : String(summary.total_events)],
+            ['Unique content', summary.unique_content_count == null ? 'Unavailable' : String(summary.unique_content_count)],
+            ['Average event duration', formatDuration(summary.avg_session_duration_seconds) ?? 'Unavailable'],
+          ].map(([label, value], index) => (
+            <div key={label} className={`px-4 py-3 ${index % 2 === 1 ? 'border-l border-line' : ''} ${index >= 2 ? 'border-t border-line md:border-t-0 md:border-l md:border-line' : ''}`}>
+              <dt className="text-xs text-ink-soft">{label}</dt>
+              <dd className="mt-1 text-sm font-medium text-ink">{value}</dd>
             </div>
-            <div>
-              <label className="block text-sm text-gray-400 mb-1">Device</label>
-              <select
-                className="input"
-                value={form.device_type}
-                onChange={(e) => setForm({ ...form, device_type: e.target.value })}
-              >
-                {DEVICES.map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-sm text-gray-400 mb-1">Content Title</label>
-              <input
-                type="text"
-                className="input"
-                placeholder="Stranger Things S4"
-                value={form.content_title}
-                onChange={(e) => setForm({ ...form, content_title: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className="block text-sm text-gray-400 mb-1">Genre</label>
-              <select
-                className="input"
-                value={form.content_genre}
-                onChange={(e) => setForm({ ...form, content_genre: e.target.value })}
-              >
-                {GENRES.map((g) => (
-                  <option key={g} value={g}>{g}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-sm text-gray-400 mb-1">Duration (seconds)</label>
-              <input
-                type="number"
-                className="input"
-                placeholder="2700"
-                min="0"
-                value={form.duration_seconds}
-                onChange={(e) => setForm({ ...form, duration_seconds: e.target.value })}
-              />
-            </div>
-            <div className="flex items-end">
-              <button type="submit" className="btn-primary w-full">Save Event</button>
-            </div>
-          </form>
-        </div>
+          ))}
+        </dl>
       )}
 
-      {/* Events table */}
-      {loading ? (
-        <div className="flex justify-center py-12">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-500" />
-        </div>
-      ) : events.length === 0 ? (
-        <div className="card text-center py-12 text-gray-500">
-          No engagement events yet. Log your first event above.
-        </div>
-      ) : (
-        <div className="card overflow-hidden p-0">
-          <table className="w-full text-sm">
-            <thead className="bg-gray-800 border-b border-gray-700">
+      {showForm && (
+        <form id="log-event" className="workspace-panel space-y-4" onSubmit={handleLog}>
+          <h2 className="section-title">Log an event</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="label" htmlFor="event-type">Event type</label>
+              <select id="event-type" className="input" value={form.event_type} onChange={(event) => setForm({ ...form, event_type: event.target.value })}>
+                {EVENT_TYPES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="device">Device</label>
+              <select id="device" className="input" value={form.device_type} onChange={(event) => setForm({ ...form, device_type: event.target.value })}>
+                {DEVICES.map((device) => <option key={device} value={device}>{device}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="title">Content title</label>
+              <input id="title" className="input" value={form.content_title} onChange={(event) => setForm({ ...form, content_title: event.target.value })} />
+            </div>
+            <div>
+              <label className="label" htmlFor="genre">Genre</label>
+              <select id="genre" className="input" value={form.content_genre} onChange={(event) => setForm({ ...form, content_genre: event.target.value })}>
+                {GENRES.map((genre) => <option key={genre} value={genre}>{genre}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor="duration">Duration in seconds</label>
+              <input
+                id="duration"
+                className="input"
+                inputMode="numeric"
+                value={form.duration_seconds}
+                onChange={(event) => setForm({ ...form, duration_seconds: event.target.value })}
+                aria-describedby="duration-hint"
+              />
+              <p id="duration-hint" className="mt-1 text-xs text-ink-soft">Optional. Leave blank when the event has no duration.</p>
+            </div>
+          </div>
+          {formError && <p className="text-sm text-danger" role="alert">{formError}</p>}
+          <button type="submit" className="btn-primary" disabled={saving}>
+            {saving ? 'Saving event…' : 'Save event'}
+          </button>
+        </form>
+      )}
+
+      {eventsState === 'ready' && mix.length > 0 && (
+        <section className="workspace-panel space-y-2">
+          <h2 className="section-title">Events on this page</h2>
+          <p className="text-sm text-ink-soft">Counts use the events loaded below, up to the latest 50. This is not a historical trend.</p>
+          <div className="h-48" role="img" aria-label="Count of loaded events by type. The table lists each event.">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={mix}>
+                <XAxis dataKey="type" tick={{ fill: '#62596E', fontSize: 11 }} />
+                <YAxis allowDecimals={false} tick={{ fill: '#62596E', fontSize: 11 }} width={32} />
+                <Tooltip contentStyle={{ background: '#fff', border: '1px solid #E1DCE8', borderRadius: 6, fontSize: 12 }} />
+                <Bar dataKey="count" fill="#8061A2" radius={[2, 2, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      )}
+
+      {eventsState === 'loading' && <LoadingBlock label="Loading activity" />}
+      {eventsState === 'error' && <ErrorBlock message={eventsError} onRetry={loadEvents} />}
+      {eventsState === 'ready' && events.length === 0 && (
+        <EmptyBlock
+          title="No events yet"
+          detail="Start with a watch or search. You can add the title, genre, and duration if available."
+          action={!showForm && (
+            <button type="button" className="btn-secondary" onClick={() => setShowForm(true)}>Log your first event</button>
+          )}
+        />
+      )}
+      {eventsState === 'ready' && events.length > 0 && (
+        <div className="surface table-wrap">
+          <table className="data-table min-w-[640px]">
+            <thead>
               <tr>
-                {['Type', 'Content', 'Genre', 'Duration', 'Device', 'Timestamp'].map((h) => (
-                  <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                    {h}
-                  </th>
-                ))}
+                <th scope="col">Event</th>
+                <th scope="col">Content</th>
+                <th scope="col">Genre</th>
+                <th scope="col">Watch duration</th>
+                <th scope="col">Device</th>
+                <th scope="col">When</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-800">
-              {events.map((ev) => (
-                <tr key={ev.id} className="hover:bg-gray-800/50 transition-colors">
-                  <td className="px-4 py-3">
-                    <span className="capitalize text-brand-400 font-medium">{ev.event_type}</span>
-                  </td>
-                  <td className="px-4 py-3 text-gray-300">{ev.content_title ?? '—'}</td>
-                  <td className="px-4 py-3 text-gray-400">{ev.content_genre ?? '—'}</td>
-                  <td className="px-4 py-3 text-gray-400">
-                    {ev.duration_seconds ? `${Math.floor(ev.duration_seconds / 60)}m` : '—'}
-                  </td>
-                  <td className="px-4 py-3 text-gray-400 capitalize">{ev.device_type ?? '—'}</td>
-                  <td className="px-4 py-3 text-gray-500 text-xs">
-                    {new Date(ev.timestamp).toLocaleString()}
-                  </td>
+            <tbody>
+              {events.map((item) => (
+                <tr key={item.id}>
+                  <td>{eventLabel(item.event_type)}</td>
+                  <td>{item.content_title || 'None recorded'}</td>
+                  <td>{item.content_genre || 'None recorded'}</td>
+                  <td>{item.duration_seconds == null ? 'None recorded' : (formatDuration(item.duration_seconds) ?? 'Unavailable')}</td>
+                  <td className="capitalize">{item.device_type || 'None recorded'}</td>
+                  <td className="whitespace-nowrap">{formatDateTime(item.timestamp) ?? 'Unavailable'}</td>
                 </tr>
               ))}
             </tbody>
