@@ -17,6 +17,23 @@ from app.models import User, Subscription, EngagementEvent, ChurnPrediction, Sub
 from app.schemas import ChurnPredictionOut
 
 
+def active_customer_subscription():
+    return select(Subscription.id).where(
+        Subscription.user_id == User.id, Subscription.status == SubscriptionStatus.active
+    ).exists()
+
+
+async def current_subscription(user_id: int, db: AsyncSession) -> Subscription | None:
+    return await db.scalar(
+        select(Subscription).where(Subscription.user_id == user_id)
+        .order_by(
+            (Subscription.status == SubscriptionStatus.active).desc(),
+            Subscription.created_at.desc(),
+            Subscription.id.desc(),
+        ).limit(1)
+    )
+
+
 async def compute_user_features(user_id: int, db: AsyncSession) -> Dict[str, Any]:
     """Extract features for churn prediction for a single user.
 
@@ -27,14 +44,7 @@ async def compute_user_features(user_id: int, db: AsyncSession) -> Dict[str, Any
     thirty_days_ago = now - timedelta(days=30)
     seven_days_ago = now - timedelta(days=7)
 
-    # Subscription info
-    sub_result = await db.execute(
-        select(Subscription)
-        .where(Subscription.user_id == user_id)
-        .order_by(Subscription.created_at.desc())
-        .limit(1)
-    )
-    sub = sub_result.scalar_one_or_none()
+    sub = await current_subscription(user_id, db)
 
     days_subscribed = 0
     is_cancelled = 0
@@ -76,14 +86,15 @@ async def compute_user_features(user_id: int, db: AsyncSession) -> Dict[str, Any
     )
     event_count_7d = events_7d.scalar() or 0
 
-    # Last active timestamp
+    # Last observed activity excludes future-dated events.
     last_event = await db.execute(
         select(func.max(EngagementEvent.timestamp)).where(
-            EngagementEvent.user_id == user_id
+            EngagementEvent.user_id == user_id,
+            EngagementEvent.timestamp <= now,
         )
     )
     last_active = last_event.scalar()
-    days_since_active = (now - last_active).days if last_active else 999
+    days_since_active = (now - last_active).days if last_active else None
 
     return {
         "days_subscribed": days_subscribed,
@@ -144,7 +155,10 @@ def predict_churn_score(features: Dict[str, Any]) -> Tuple[float, List[Dict]]:
 
     # Inactivity recency
     days_idle = features["days_since_active"]
-    if days_idle > 30:
+    if days_idle is None:
+        c = 0.35
+        desc = "No previous activity recorded"
+    elif days_idle > 30:
         c = 0.35
         desc = f"Last active {days_idle} days ago (> 30 days)."
     elif days_idle > 14:
@@ -186,7 +200,7 @@ def predict_churn_score(features: Dict[str, Any]) -> Tuple[float, List[Dict]]:
             {
                 "factor": "free_plan",
                 "contribution": c,
-                "description": "User is on the free plan; free-tier users churn at higher rates.",
+                "description": "The scoring rule adds points for a free plan.",
             }
         )
         score += c
@@ -231,23 +245,23 @@ def get_retention_recommendations(
 
     if "inactivity_recency" in factor_names:
         recommendations.append(
-            "Send a re-engagement email or push notification with personalised content suggestions."
+            "Send a re-engagement email with content suggestions."
         )
 
     if "low_engagement_30d" in factor_names:
         recommendations.append(
-            "Highlight new or trending content in the user's preferred genres to drive sessions."
+            "Suggest trending content in familiar genres."
         )
 
     if "free_plan" in factor_names:
         recommendations.append(
-            "Offer a time-limited upgrade discount to convert the user to a paid plan."
+            "Consider an upgrade discount for the free plan."
         )
 
     if "low_watch_time" in factor_names and "low_engagement_30d" not in factor_names:
         # Avoid duplicate recommendations when both are present
         recommendations.append(
-            "Recommend curated short-form content to lower the barrier for engagement."
+            "Suggest short-form content."
         )
 
     if "subscription_cancelled" in factor_names:
@@ -258,7 +272,7 @@ def get_retention_recommendations(
     # Always include at least one general recommendation
     if not recommendations:
         recommendations.append(
-            "Continue monitoring engagement; the user currently shows healthy activity signals."
+            "Continue monitoring engagement."
         )
 
     return recommendations[:4]
@@ -274,6 +288,23 @@ async def run_churn_prediction(user_id: int, db: AsyncSession) -> ChurnPredictio
     The upsert (update-or-insert) pattern here prevents duplicate ChurnPrediction
     rows: a unique constraint on user_id means at most one record per user exists.
     """
+    user = await db.get(User, user_id)
+    sub = await current_subscription(user_id, db)
+    if not user.is_active or user.is_admin or sub is None or sub.status != SubscriptionStatus.active:
+        cancelled = sub is not None and sub.status == SubscriptionStatus.cancelled
+        # Keep legacy scalar fields while explicitly marking the result as ineligible.
+        return ChurnPredictionOut(
+            user_id=user_id,
+            churn_probability=1.0 if cancelled else 0.0,
+            risk_level="high" if cancelled else "low",
+            predicted_at=datetime.utcnow(),
+            assessment_eligible=False,
+            is_cancelled=cancelled,
+            has_subscription=sub is not None,
+            risk_factors=[],
+            retention_recommendations=[],
+        )
+
     features = await compute_user_features(user_id, db)
     prob, risk_factors = predict_churn_score(features)
     risk = get_risk_level(prob)
@@ -287,10 +318,10 @@ async def run_churn_prediction(user_id: int, db: AsyncSession) -> ChurnPredictio
     snapshot["recommendations"] = recommendations
     snapshot["scoring_method"] = "heuristic_rule_based"
     snapshot["assessed_at"] = assessed_at.isoformat()
-    if not features.get("has_subscription"):
-        snapshot["has_subscription"] = False
-    if features["is_cancelled"]:
-        snapshot["is_cancelled"] = True
+    # Always store both booleans explicitly so legacy-record reads never see None
+    # when the value is a known false.
+    snapshot["has_subscription"] = bool(features.get("has_subscription", False))
+    snapshot["is_cancelled"] = bool(features["is_cancelled"])
 
     # Upsert — prevents duplicate rows; updates existing record if present.
     existing = await db.execute(
@@ -321,6 +352,7 @@ async def run_churn_prediction(user_id: int, db: AsyncSession) -> ChurnPredictio
         churn_probability=prediction.churn_probability,
         risk_level=prediction.risk_level,
         predicted_at=prediction.predicted_at,
+        assessment_eligible=True,
         scoring_method=snapshot.get("scoring_method"),
         assessed_at=assessed_at,
         is_cancelled=bool(features["is_cancelled"]),

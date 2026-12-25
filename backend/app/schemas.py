@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional, List
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 from app.models import SubscriptionStatus, SubscriptionPlan
 
@@ -73,6 +73,12 @@ class SubscriptionOut(BaseModel):
     auto_renew: bool
     created_at: datetime
 
+    @model_validator(mode="after")
+    def normalize_cancelled_renewal(self):
+        if self.status == SubscriptionStatus.cancelled:
+            self.auto_renew = False
+        return self
+
     class Config:
         from_attributes = True
 
@@ -116,6 +122,7 @@ class ChurnPredictionOut(BaseModel):
     predicted_at: datetime
 
     # New fields added in Phase 1 — all optional for backward compatibility.
+    assessment_eligible: Optional[bool] = None
     scoring_method: Optional[str] = None
     assessed_at: Optional[datetime] = None
     is_cancelled: Optional[bool] = None

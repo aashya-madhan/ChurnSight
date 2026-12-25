@@ -26,7 +26,7 @@ TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False, class
 
 
 async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-    async with TestSessionLocal() as session:
+    async with TestSessionLocal.begin() as session:
         yield session
 
 

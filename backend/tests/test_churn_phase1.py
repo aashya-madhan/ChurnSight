@@ -5,6 +5,7 @@ All tests use an in-memory SQLite database via the conftest fixtures.
 The production database (churnsight.db) is never read or written.
 """
 import json
+import logging
 from datetime import datetime, timedelta
 
 import pytest
@@ -230,3 +231,205 @@ async def test_nonexistent_user_prediction(db: AsyncSession, client: AsyncClient
         headers={"Authorization": f"Bearer {admin_token}"},
     )
     assert resp.status_code == 404, f"Expected 404, got {resp.status_code}: {resp.text}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Correction-pass regression tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── R1. APP_ENV case-insensitivity ────────────────────────────────────────────
+
+def test_app_env_normalisation():
+    """config.settings.app_env must always be lowercase after import."""
+    from app.config import settings
+    assert settings.app_env == settings.app_env.strip().lower(), (
+        f"app_env not normalised: {settings.app_env!r}"
+    )
+
+# ── R2. is_cancelled is always a bool in run_churn_prediction output ─────────
+
+async def test_is_cancelled_bool_type_active(db: AsyncSession, client: AsyncClient):
+    """Active customer: is_cancelled must be False (bool), not 0 (int)."""
+    user = await create_test_user(db, username="bool_active", email="boolactive@example.com")
+    await create_subscription(db, user.id, status=SubscriptionStatus.active)
+    await db.commit()
+
+    result = await run_churn_prediction(user.id, db)
+    assert result.is_cancelled is False, (
+        f"Expected False (bool), got {result.is_cancelled!r} ({type(result.is_cancelled).__name__})"
+    )
+
+
+async def test_is_cancelled_bool_type_cancelled(db: AsyncSession, client: AsyncClient):
+    """Cancelled customer: is_cancelled must be True (bool), not 1 (int)."""
+    user = await create_test_user(db, username="bool_cancelled", email="boolcancelled@example.com")
+    await create_subscription(db, user.id, status=SubscriptionStatus.cancelled)
+    await db.commit()
+
+    result = await run_churn_prediction(user.id, db)
+    assert result.is_cancelled is True, (
+        f"Expected True (bool), got {result.is_cancelled!r} ({type(result.is_cancelled).__name__})"
+    )
+
+
+# ── R3. is_cancelled normalised to bool in legacy all-predictions path ────────
+
+async def test_all_predictions_is_cancelled_bool(db: AsyncSession, client: AsyncClient):
+    """all-predictions must return is_cancelled as a bool even for older records
+    whose snapshot stored the value as an integer."""
+    # Manually insert a legacy-style prediction with int is_cancelled in snapshot
+    user = await create_test_user(db, username="legacy_user", email="legacy@example.com")
+    await db.commit()
+
+    legacy_snapshot = json.dumps({
+        "is_cancelled": 1,       # int — the old format
+        "has_subscription": 1,   # int — the old format
+        "scoring_method": "heuristic_rule_based",
+        "assessed_at": datetime.utcnow().isoformat(),
+    })
+    pred = ChurnPrediction(
+        user_id=user.id,
+        churn_probability=1.0,
+        risk_level="high",
+        predicted_at=datetime.utcnow(),
+        features_snapshot=legacy_snapshot,
+    )
+    db.add(pred)
+    await db.commit()
+
+    admin_token = await get_admin_token(client, db)
+    resp = await client.get(
+        "/api/analytics/churn/all-predictions",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    target = next((r for r in rows if r["user_id"] == user.id), None)
+    assert target is not None, "Legacy prediction not returned"
+    assert target["is_cancelled"] is True, (
+        f"Expected True (bool JSON), got {target['is_cancelled']!r}"
+    )
+    assert target["has_subscription"] is True, (
+        f"Expected True (bool JSON), got {target['has_subscription']!r}"
+    )
+
+
+# ── R4. Resubscribed customer counted as active, not excluded ─────────────────
+
+async def test_resubscribed_customer_counted_as_active(db: AsyncSession, client: AsyncClient):
+    """A customer with a historical cancelled subscription AND a current active
+    subscription must appear in the active_user_ids set exactly once."""
+    user = await create_test_user(db, username="resub_user", email="resub@example.com")
+    # Historical cancelled subscription
+    old_sub = Subscription(
+        user_id=user.id,
+        plan=SubscriptionPlan.basic,
+        status=SubscriptionStatus.cancelled,
+        start_date=datetime.utcnow() - timedelta(days=200),
+        monthly_price=9.99,
+    )
+    # Current active subscription
+    new_sub = Subscription(
+        user_id=user.id,
+        plan=SubscriptionPlan.premium,
+        status=SubscriptionStatus.active,
+        start_date=datetime.utcnow() - timedelta(days=10),
+        monthly_price=19.99,
+    )
+    db.add(old_sub)
+    db.add(new_sub)
+    await db.flush()
+
+    # Run a prediction so this user has a risk record
+    await db.commit()
+    await run_churn_prediction(user.id, db)
+    await db.commit()
+
+    admin_token = await get_admin_token(client, db)
+    resp = await client.get(
+        "/api/analytics/churn/overview",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+
+    # The resubscribed user has an active subscription, so they must appear in
+    # one of the risk buckets (not unassessed, not excluded entirely).
+    total_risk = data["high_risk_users"] + data["medium_risk_users"] + data["low_risk_users"]
+    assert total_risk >= 1, (
+        f"Resubscribed active user not counted in any risk bucket: {data}"
+    )
+
+
+# ── R5. Cancelled customer not in actionable risk counts ─────────────────────
+
+async def test_cancelled_customer_excluded_from_risk_counts(
+    db: AsyncSession, client: AsyncClient
+):
+    """A cancelled customer's prediction must not inflate any risk bucket."""
+    user = await create_test_user(db, username="excl_user", email="excl@example.com")
+    await create_subscription(db, user.id, status=SubscriptionStatus.cancelled)
+    await db.commit()
+
+    await run_churn_prediction(user.id, db)
+    await db.commit()
+
+    admin_token = await get_admin_token(client, db)
+    resp = await client.get(
+        "/api/analytics/churn/overview",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+
+    # admin user has no subscription either, so active_user_ids should be empty.
+    total_risk = data["high_risk_users"] + data["medium_risk_users"] + data["low_risk_users"]
+    assert total_risk == 0, (
+        f"Cancelled user leaked into risk counts: high={data['high_risk_users']}, "
+        f"medium={data['medium_risk_users']}, low={data['low_risk_users']}"
+    )
+
+
+# ── R6. Server-side logging on prediction failure ─────────────────────────────
+
+async def test_prediction_error_logged_not_exposed(
+    db: AsyncSession, client: AsyncClient, caplog
+):
+    """A prediction failure must log the exception server-side and return a
+    generic 500 — not a stack trace — to the client."""
+    from unittest.mock import AsyncMock, patch
+
+    admin_token = await get_admin_token(client, db)
+
+    # Create a real user so the 404 check passes
+    user = await create_test_user(db, username="err_user", email="err@example.com")
+    await db.commit()
+
+    with patch(
+        "app.routers.analytics.run_churn_prediction",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("db exploded"),
+    ):
+        with caplog.at_level(logging.ERROR, logger="app.routers.analytics"):
+            resp = await client.post(
+                f"/api/analytics/churn/predict/{user.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 500, f"Expected 500, got {resp.status_code}"
+    body = resp.json()
+    assert "detail" in body
+    assert body["detail"] == "Prediction failed", (
+        f"Generic message expected, got: {body['detail']}"
+    )
+    # Internal error message must NOT appear in the client response
+    assert "db exploded" not in resp.text
+
+    # The real error must have been logged server-side.
+    # Use getMessage() — the .message attribute is only set after formatting.
+    assert any(
+        "db exploded" in r.getMessage() or (r.exc_info and "db exploded" in str(r.exc_info[1]))
+        for r in caplog.records
+    ), (
+        f"Exception was not logged server-side. Records: {[r.getMessage() for r in caplog.records]}"
+    )

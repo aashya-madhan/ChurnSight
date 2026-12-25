@@ -1,11 +1,10 @@
 import axios from 'axios'
 
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
   headers: { 'Content-Type': 'application/json' },
 })
 
-// Attach JWT token on every request
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('access_token')
   if (token) {
@@ -14,21 +13,25 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-// Redirect to login on 401
 api.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
+    const token = localStorage.getItem('access_token')
+    const pathname = window.location.pathname
+    if (
+      err.response?.status === 401 &&
+      token && err.config?.headers?.Authorization === 'Bearer ' + token &&
+      pathname !== '/login'
+    ) {
       localStorage.removeItem('access_token')
-      window.location.href = '/login'
+      window.location.replace(pathname === '/' ? '/' : '/login')
     }
     return Promise.reject(err)
-  }
+  },
 )
 
 export default api
 
-// ── Auth ──────────────────────────────────────────────────────────────────────
 export const login = (username, password) => {
   const form = new URLSearchParams()
   form.append('username', username)
@@ -40,26 +43,28 @@ export const login = (username, password) => {
 
 export const register = (data) => api.post('/auth/register', data)
 
-// ── Users ─────────────────────────────────────────────────────────────────────
 export const getMe = () => api.get('/users/me')
 export const updateMe = (data) => api.put('/users/me', data)
 export const listUsers = (skip = 0, limit = 50) =>
-  api.get(`/users/?skip=${skip}&limit=${limit}`)
+  api.get('/users/', { params: { skip, limit } })
 
-// ── Subscriptions ─────────────────────────────────────────────────────────────
 export const createSubscription = (data) => api.post('/subscriptions/', data)
 export const mySubscriptions = () => api.get('/subscriptions/me')
 export const cancelSubscription = (id, reason = '') =>
   api.delete(`/subscriptions/${id}/cancel?reason=${encodeURIComponent(reason)}`)
-export const listAllSubscriptions = (status = null) =>
-  api.get('/subscriptions/', { params: status ? { status_filter: status } : {} })
+export const listAllSubscriptions = (status = null, skip = 0, limit = 100) =>
+  api.get('/subscriptions/', {
+    params: {
+      ...(status ? { status_filter: status } : {}),
+      skip,
+      limit,
+    },
+  })
 
-// ── Engagement ────────────────────────────────────────────────────────────────
 export const logEvent = (data) => api.post('/engagement/', data)
 export const logEventsBatch = (events) => api.post('/engagement/batch', events)
 export const myEvents = (params = {}) => api.get('/engagement/me', { params })
 
-// ── Analytics ─────────────────────────────────────────────────────────────────
 export const myEngagementSummary = () => api.get('/analytics/engagement/me')
 export const predictMyChurn = () => api.post('/analytics/churn/predict/me')
 export const churnOverview = () => api.get('/analytics/churn/overview')

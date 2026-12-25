@@ -1,7 +1,10 @@
+from datetime import datetime
 from typing import List
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, outerjoin
+from sqlalchemy import select, func
 
 from app.database import get_db
 from app.models import User, Subscription, EngagementEvent, ChurnPrediction, SubscriptionStatus
@@ -10,9 +13,10 @@ from app.schemas import (
     PlanDistribution, GenreEngagement, ChurnPredictionOut,
 )
 from app.security import get_current_active_user, get_admin_user
-from app.services.churn_predictor import run_churn_prediction
+from app.services.churn_predictor import active_customer_subscription, run_churn_prediction
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
+logger = logging.getLogger(__name__)
 
 
 # ── Per-user engagement summary ───────────────────────────────────────────────
@@ -104,7 +108,9 @@ async def _build_engagement_summary(user_id: int, db: AsyncSession) -> Engagemen
 
     # Last active
     la_q = await db.execute(
-        select(func.max(EngagementEvent.timestamp)).where(EngagementEvent.user_id == user_id)
+        select(func.max(EngagementEvent.timestamp)).where(
+            EngagementEvent.user_id == user_id, EngagementEvent.timestamp <= datetime.utcnow()
+        )
     )
     last_active = la_q.scalar()
 
@@ -131,6 +137,7 @@ async def predict_my_churn(
     try:
         prediction = await run_churn_prediction(current_user.id, db)
     except Exception:
+        logger.exception("Prediction failed for user_id=%s", current_user.id)
         raise HTTPException(status_code=500, detail="Prediction failed")
     return prediction
 
@@ -149,6 +156,7 @@ async def predict_user_churn(
     try:
         prediction = await run_churn_prediction(user_id, db)
     except Exception:
+        logger.exception("Prediction failed for user_id=%s", user_id)
         raise HTTPException(status_code=500, detail="Prediction failed")
     return prediction
 
@@ -158,17 +166,31 @@ async def predict_all_churn(
     _admin: User = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    users = await db.execute(select(User).where(User.is_active == True))
-    all_users = users.scalars().all()
+    user_ids = (await db.scalars(
+        select(User.id).where(
+            User.is_active.is_(True), User.is_admin.is_(False), active_customer_subscription()
+        )
+    )).all()
     results = []
-    for user in all_users:
+    for user_id in user_ids:
         try:
-            pred = await run_churn_prediction(user.id, db)
-            results.append(pred)
+            async with db.begin_nested():
+                pred = await run_churn_prediction(user_id, db)
+            if pred.assessment_eligible:
+                results.append(pred)
         except Exception:
-            # Skip individual failures; do not abort the whole batch.
-            continue
+            logger.exception("Batch assessment failed for user_id=%s", user_id)
     return results
+
+
+def current_assessment():
+    latest_active_update = (
+        select(func.max(func.coalesce(Subscription.updated_at, Subscription.created_at)))
+        .where(Subscription.user_id == User.id, Subscription.status == SubscriptionStatus.active)
+        .correlate(User)
+        .scalar_subquery()
+    )
+    return ChurnPrediction.predicted_at >= latest_active_update
 
 
 @router.get("/churn/overview", response_model=ChurnOverviewStats)
@@ -176,57 +198,24 @@ async def churn_overview(
     _admin: User = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    total_users = (await db.execute(select(func.count(User.id)))).scalar() or 0
-    active_subs = (
-        await db.execute(
-            select(func.count(Subscription.id)).where(
-                Subscription.status == SubscriptionStatus.active
-            )
-        )
-    ).scalar() or 0
-    cancelled_subs = (
-        await db.execute(
-            select(func.count(Subscription.id)).where(
-                Subscription.status == SubscriptionStatus.cancelled
-            )
-        )
-    ).scalar() or 0
-
-    # cancellation_share_percent: cancelled / (active + cancelled) * 100
-    # This is a cancellation share, not a period-based churn rate.
+    total_users = await db.scalar(select(func.count(User.id)).where(User.is_admin.is_(False)))
+    counts = dict((await db.execute(
+        select(Subscription.status, func.count(Subscription.id))
+        .join(User, User.id == Subscription.user_id)
+        .where(User.is_admin.is_(False))
+        .group_by(Subscription.status)
+    )).all())
+    active_subs = counts.get(SubscriptionStatus.active, 0)
+    cancelled_subs = counts.get(SubscriptionStatus.cancelled, 0)
     total_subs = active_subs + cancelled_subs
-    cancellation_share = round(cancelled_subs / total_subs * 100, 2) if total_subs > 0 else 0.0
+    cancellation_share = round(cancelled_subs / total_subs * 100, 2) if total_subs else 0.0
 
-    # Risk counts — active-subscription users only (excludes already-cancelled customers
-    # from actionable retention metrics).
-    active_user_ids_q = await db.execute(
-        select(Subscription.user_id).where(
-            Subscription.status == SubscriptionStatus.active
-        )
-    )
-    active_user_ids = {row[0] for row in active_user_ids_q.all()}
-
-    high = 0
-    medium = 0
-    low = 0
-    assessed_active_user_ids = set()
-
-    if active_user_ids:
-        risk_rows = await db.execute(
-            select(ChurnPrediction.user_id, ChurnPrediction.risk_level).where(
-                ChurnPrediction.user_id.in_(active_user_ids)
-            )
-        )
-        for uid, level in risk_rows.all():
-            assessed_active_user_ids.add(uid)
-            if level == "high":
-                high += 1
-            elif level == "medium":
-                medium += 1
-            elif level == "low":
-                low += 1
-
-    unassessed = len(active_user_ids - assessed_active_user_ids)
+    risk_counts = dict((await db.execute(
+        select(ChurnPrediction.risk_level, func.count(User.id))
+        .outerjoin(ChurnPrediction, (ChurnPrediction.user_id == User.id) & current_assessment())
+        .where(User.is_admin.is_(False), User.is_active.is_(True), active_customer_subscription())
+        .group_by(ChurnPrediction.risk_level)
+    )).all())
 
     return ChurnOverviewStats(
         total_users=total_users,
@@ -234,10 +223,10 @@ async def churn_overview(
         cancelled_subscriptions=cancelled_subs,
         churn_rate_percent=cancellation_share,  # legacy field — same value, old name
         cancellation_share_percent=cancellation_share,
-        high_risk_users=high,
-        medium_risk_users=medium,
-        low_risk_users=low,
-        unassessed_users=unassessed,
+        high_risk_users=risk_counts.get("high", 0),
+        medium_risk_users=risk_counts.get("medium", 0),
+        low_risk_users=risk_counts.get("low", 0),
+        unassessed_users=risk_counts.get(None, 0),
     )
 
 
@@ -247,14 +236,17 @@ async def all_predictions(
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(
-        select(ChurnPrediction).order_by(ChurnPrediction.churn_probability.desc())
+        select(ChurnPrediction, (User.is_active.is_(True) & current_assessment()).label("eligible"))
+        .join(User, User.id == ChurnPrediction.user_id)
+        .where(User.is_admin.is_(False))
+        .order_by(ChurnPrediction.churn_probability.desc())
     )
-    orm_rows = result.scalars().all()
+    orm_rows = result.all()
     # Build Pydantic responses; new Phase 1 fields will be None for legacy records
     # that have no enriched snapshot.
     import json as _json
     out = []
-    for row in orm_rows:
+    for row, eligible in orm_rows:
         snapshot = {}
         if row.features_snapshot:
             try:
@@ -275,10 +267,12 @@ async def all_predictions(
                 churn_probability=row.churn_probability,
                 risk_level=row.risk_level,
                 predicted_at=row.predicted_at,
+                assessment_eligible=bool(eligible),
                 scoring_method=snapshot.get("scoring_method"),
                 assessed_at=assessed_at,
-                is_cancelled=snapshot.get("is_cancelled"),
-                has_subscription=snapshot.get("has_subscription"),
+                # Normalise to bool — legacy snapshots may store 0/1 as int.
+                is_cancelled=bool(snapshot["is_cancelled"]) if "is_cancelled" in snapshot else None,
+                has_subscription=bool(snapshot["has_subscription"]) if "has_subscription" in snapshot else None,
                 risk_factors=snapshot.get("risk_factors"),
                 retention_recommendations=snapshot.get("recommendations"),
             )
@@ -303,7 +297,8 @@ async def genre_engagement(
             # Event count covers all event types for this genre
             func.count(EngagementEvent.id).label("event_count"),
         )
-        .where(EngagementEvent.content_genre.isnot(None))
+        .join(User, User.id == EngagementEvent.user_id)
+        .where(EngagementEvent.content_genre.isnot(None), User.is_admin.is_(False))
         .group_by(EngagementEvent.content_genre)
         .order_by(
             func.sum(EngagementEvent.duration_seconds)
@@ -333,7 +328,8 @@ async def plan_distribution(
             Subscription.plan,
             func.count(Subscription.id).label("cnt"),
         )
-        .where(Subscription.status == SubscriptionStatus.active)
+        .join(User, User.id == Subscription.user_id)
+        .where(Subscription.status == SubscriptionStatus.active, User.is_admin.is_(False))
         .group_by(Subscription.plan)
     )
     data = rows.all()

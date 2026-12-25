@@ -1,70 +1,125 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { listUsers } from '../../services/api'
-import toast from 'react-hot-toast'
-import { Users } from 'lucide-react'
+import PageHeader from '../../components/PageHeader'
+import { EmptyBlock, ErrorBlock, LoadingBlock } from '../../components/Feedback'
+import { collectPages, describeApiError, formatDate } from '../../lib/format'
 
 export default function AdminUsers() {
   const [users, setUsers] = useState([])
+  const [capped, setCapped] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const [query, setQuery] = useState('')
+  const [role, setRole] = useState('all')
 
   useEffect(() => {
-    listUsers()
-      .then((res) => setUsers(res.data))
-      .catch(() => toast.error('Failed to load users'))
-      .finally(() => setLoading(false))
+    load()
   }, [])
+
+  function load() {
+    setLoading(true)
+    setError(null)
+    collectPages((skip, limit) => listUsers(skip, limit), 100)
+      .then((result) => {
+        setUsers(result.rows)
+        setCapped(result.capped)
+      })
+      .catch((err) => setError(describeApiError(err, 'Accounts could not be loaded.')))
+      .finally(() => setLoading(false))
+  }
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    return users.filter((user) => {
+      if (role === 'admin' && !user.is_admin) return false
+      if (role === 'customer' && user.is_admin) return false
+      if (!needle) return true
+      return [user.username, user.email, user.full_name, String(user.id)]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(needle)
+    })
+  }, [users, query, role])
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-          <Users className="text-brand-500" size={24} />
-          All Users
-        </h1>
-        <p className="text-gray-400 mt-1">{users.length} registered users</p>
+      <PageHeader
+        eyebrow="Directory"
+        title="Registered accounts"
+        description="Find customer and administrator accounts by name, email, or role."
+      />
+
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <div className="flex-1">
+          <label className="label" htmlFor="user-search">Search</label>
+          <input
+            id="user-search"
+            className="input"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Name, username, or email"
+          />
+        </div>
+        <div>
+          <label className="label" htmlFor="user-role">Role</label>
+          <select id="user-role" className="input" value={role} onChange={(event) => setRole(event.target.value)}>
+            <option value="all">All roles</option>
+            <option value="admin">Administrators</option>
+            <option value="customer">Customers</option>
+          </select>
+        </div>
       </div>
 
+      {capped && (
+        <p className="text-sm text-warn">The directory stopped at the page limit. Some accounts may be missing.</p>
+      )}
+
       {loading ? (
-        <div className="flex justify-center py-16">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-500" />
-        </div>
+        <LoadingBlock label="Loading accounts" />
+      ) : error ? (
+        <ErrorBlock message={error} onRetry={load} />
+      ) : visible.length === 0 ? (
+        <EmptyBlock
+          title={users.length === 0 ? 'No accounts found' : 'No accounts match'}
+          detail={users.length === 0 ? 'Reload the directory to check for newly registered accounts.' : 'Clear the search and role filter to see all accounts.'}
+          action={users.length === 0 ? (
+            <button type="button" className="btn-secondary" onClick={load}>Reload accounts</button>
+          ) : (
+            <button type="button" className="btn-secondary" onClick={() => { setQuery(''); setRole('all') }}>Clear filters</button>
+          )}
+        />
       ) : (
-        <div className="card overflow-hidden p-0">
-          <table className="w-full text-sm">
-            <thead className="bg-gray-800 border-b border-gray-700">
+        <div className="surface table-wrap" tabIndex={0} role="region" aria-label="Registered accounts table">
+          <table className="data-table min-w-[640px]">
+            <thead>
               <tr>
-                {['ID', 'Username', 'Email', 'Full Name', 'Admin', 'Active', 'Joined'].map((h) => (
-                  <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                    {h}
-                  </th>
-                ))}
+                <th scope="col">Account holder</th>
+                <th scope="col">Email</th>
+                <th scope="col">Role</th>
+                <th scope="col">Account</th>
+                <th scope="col">Joined</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-800">
-              {users.map((u) => (
-                <tr key={u.id} className="hover:bg-gray-800/50">
-                  <td className="px-4 py-3 text-gray-500">#{u.id}</td>
-                  <td className="px-4 py-3 text-white font-medium">{u.username}</td>
-                  <td className="px-4 py-3 text-gray-300">{u.email}</td>
-                  <td className="px-4 py-3 text-gray-400">{u.full_name ?? '—'}</td>
-                  <td className="px-4 py-3">
-                    {u.is_admin
-                      ? <span className="badge-low">Yes</span>
-                      : <span className="text-gray-600 text-xs">No</span>}
+            <tbody>
+              {visible.map((user) => (
+                <tr key={user.id}>
+                  <td>
+                    <p className="font-medium">{user.full_name || user.username}</p>
+                    <p className="text-xs text-ink-soft">{user.username} · #{user.id}</p>
                   </td>
-                  <td className="px-4 py-3">
-                    {u.is_active
-                      ? <span className="badge-low">Active</span>
-                      : <span className="badge-high">Inactive</span>}
-                  </td>
-                  <td className="px-4 py-3 text-gray-500 text-xs">
-                    {new Date(u.created_at).toLocaleDateString()}
-                  </td>
+                  <td>{user.email}</td>
+                  <td>{user.is_admin ? 'Administrator' : 'Customer'}</td>
+                  <td>{user.is_active ? 'Active' : 'Inactive'}</td>
+                  <td className="whitespace-nowrap">{formatDate(user.created_at) ?? 'Unavailable'}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+      )}
+      {!loading && !error && (
+        <p className="text-xs text-ink-soft">{visible.length} of {users.length} accounts</p>
       )}
     </div>
   )

@@ -4,10 +4,9 @@
 
 # ── Secrets & environment variables ──────────
 .env
-.env.local
-.env.*.local
-.env.production
-.env.staging
+.env.*
+!.env.example
+!.env.*.example
 
 # ── Python / Backend ─────────────────────────
 __pycache__/
@@ -34,6 +33,15 @@ build/
 *.db
 *.sqlite
 *.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Alembic (keep alembic.ini and versions/, ignore local cache)
 alembic/versions/__pycache__/
@@ -42,6 +50,7 @@ alembic/versions/__pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+coverage/
 coverage.xml
 *.cover
 
@@ -57,11 +66,12 @@ yarn-error.log*
 pnpm-debug.log*
 
 # Vite build output
-frontend/dist/
-frontend/dist-ssr/
+dist-ssr/
+.vite/
 
 # ── IDE / Editor ──────────────────────────────
 .vscode/
+.vs/
 .idea/
 *.swp
 *.swo
@@ -84,4 +94,16 @@ logs/
 *.bak
 *.tmp
 *.temp
+*.tsbuildinfo
 .cache/
+
+# Local agent review output and session state. Shared rules stay eligible for tracking.
+/backend/.agents/review.json
+/backend/.agents/review.md
+**/.codex/sessions/
+**/.codex/log/
+**/.codex/history.jsonl
+**/.cursor/local/
+**/.kiro/local/
+.ai-scratch/
+/FINAL_QA_REPORT.md

@@ -1,159 +1,238 @@
-import { useEffect, useState } from 'react'
-import { predictMyChurn, myEngagementSummary } from '../services/api'
+import { useEffect, useRef, useState } from 'react'
+import { myEngagementSummary, mySubscriptions, predictMyChurn } from '../services/api'
+import { useAuth } from '../context/AuthContext'
+import PageHeader from '../components/PageHeader'
 import RiskBadge from '../components/RiskBadge'
-import toast from 'react-hot-toast'
-import { TrendingDown, RefreshCw } from 'lucide-react'
-import { RadialBarChart, RadialBar, ResponsiveContainer, Tooltip } from 'recharts'
-
-function fmt(seconds) {
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  return h > 0 ? `${h}h ${m}m` : `${m}m`
-}
+import { ErrorBlock, LoadingBlock } from '../components/Feedback'
+import { describeApiError, formatDateTime, formatDuration } from '../lib/format'
+import {
+  assessmentStatus,
+  assessmentTimestamp,
+  contributionPoints,
+  customerGuidance,
+  eligibilityFromSubscriptions,
+  heuristicScore,
+  isLegacyAssessment,
+  riskFactorDescription,
+} from '../lib/assessment'
 
 export default function ChurnRisk() {
+  const { user } = useAuth()
+  const pending = useRef(false)
+  const [running, setRunning] = useState(false)
+  const [started, setStarted] = useState(false)
   const [prediction, setPrediction] = useState(null)
+  const [predictionError, setPredictionError] = useState(null)
   const [summary, setSummary] = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
+  const [summaryError, setSummaryError] = useState(null)
+  const [subscriptions, setSubscriptions] = useState(null)
+  const [subscriptionError, setSubscriptionError] = useState(null)
 
-  async function fetchData() {
-    try {
-      const [predRes, sumRes] = await Promise.all([
-        predictMyChurn(),
-        myEngagementSummary(),
-      ])
-      setPrediction(predRes.data)
-      setSummary(sumRes.data)
-    } catch {
-      toast.error('Failed to load churn data')
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
+  useEffect(() => {
+    runAssessment()
+  }, [])
+
+  async function runAssessment() {
+    if (pending.current) return
+    pending.current = true
+    setRunning(true)
+    const [pred, eng, subs] = await Promise.allSettled([
+      predictMyChurn(),
+      myEngagementSummary(),
+      mySubscriptions(),
+    ])
+
+    if (pred.status === 'fulfilled') {
+      setPrediction(pred.value.data)
+      setPredictionError(null)
+    } else {
+      setPredictionError(describeApiError(pred.reason, 'The assessment could not be updated.'))
     }
+    if (eng.status === 'fulfilled') {
+      setSummary(eng.value.data)
+      setSummaryError(null)
+    } else {
+      setSummaryError(describeApiError(eng.reason, 'Engagement details could not be loaded.'))
+    }
+    if (subs.status === 'fulfilled') {
+      setSubscriptions(subs.value.data)
+      setSubscriptionError(null)
+    } else {
+      setSubscriptionError(describeApiError(subs.reason, 'Subscription status could not be loaded.'))
+    }
+
+    pending.current = false
+    setRunning(false)
+    setStarted(true)
   }
 
-  useEffect(() => { fetchData() }, [])
-
-  function handleRefresh() {
-    setRefreshing(true)
-    fetchData()
-  }
-
-  const riskColor = {
-    high: '#ef4444',
-    medium: '#f59e0b',
-    low: '#22c55e',
-  }
-
-  const chartData = prediction
-    ? [{ name: 'Churn Risk', value: Math.round(prediction.churn_probability * 100), fill: riskColor[prediction.risk_level] ?? '#6366f1' }]
-    : []
-
-  const tips = {
-    high: [
-      'Watch at least 3 titles this week to boost engagement',
-      'Try a new genre — variety keeps subscribers longer',
-      'Enable auto-renew to avoid accidental cancellation',
-    ],
-    medium: [
-      'You\'re moderately engaged — try to watch more regularly',
-      'Explore top-rated content in your favourite genre',
-    ],
-    low: [
-      'Great engagement! Keep exploring new content.',
-      'Consider upgrading your plan for more features.',
-    ],
-  }
+  const score = heuristicScore(prediction?.churn_probability)
+  const live = subscriptions ? eligibilityFromSubscriptions(subscriptions, true) : null
+  const status = assessmentStatus(subscriptionError ? null : live, predictionError ? null : prediction, user?.is_admin)
+  const showScore = Boolean(prediction) && !predictionError && !status
+  const legacy = isLegacyAssessment(prediction)
+  const factors = Array.isArray(prediction?.risk_factors) ? prediction.risk_factors : null
+  const guidance = customerGuidance(factors)
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-            <TrendingDown className="text-brand-500" size={24} />
-            Your Churn Risk
-          </h1>
-          <p className="text-gray-400 mt-1">Understand the likelihood of you cancelling your subscription</p>
-        </div>
-        <button
-          className="btn-secondary flex items-center gap-2"
-          onClick={handleRefresh}
-          disabled={refreshing}
-        >
-          <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
-          Refresh
-        </button>
-      </div>
+      <PageHeader
+        eyebrow="Your assessment"
+        title="Retention assessment"
+        description="This assessment uses manually weighted engagement and subscription signals. It is not a calibrated machine-learning prediction."
+        actions={(
+          <button type="button" className="btn-primary" onClick={runAssessment} disabled={running || user?.is_admin}>
+            {running ? 'Updating assessment…' : 'Update assessment'}
+          </button>
+        )}
+      />
 
-      {loading ? (
-        <div className="flex justify-center py-16">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-brand-500" />
-        </div>
+      {!started ? (
+        <LoadingBlock label="Preparing your assessment" />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* Gauge */}
-          <div className="card flex flex-col items-center gap-4">
-            <h2 className="font-semibold text-white w-full">Churn Probability</h2>
-            <div className="h-48 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <RadialBarChart
-                  innerRadius="60%"
-                  outerRadius="100%"
-                  data={chartData}
-                  startAngle={180}
-                  endAngle={0}
-                >
-                  <RadialBar dataKey="value" cornerRadius={10} />
-                  <Tooltip formatter={(v) => `${v}%`} />
-                </RadialBarChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="text-center">
-              <p className="text-5xl font-bold text-white">
-                {prediction ? Math.round(prediction.churn_probability * 100) : '—'}%
-              </p>
-              {prediction && <RiskBadge level={prediction.risk_level} />}
-            </div>
-          </div>
-
-          {/* Signals */}
-          <div className="card space-y-4">
-            <h2 className="font-semibold text-white">Engagement Signals</h2>
-            {summary && (
-              <div className="space-y-3 text-sm">
-                {[
-                  ['Total watch time', fmt(summary.total_watch_time_seconds)],
-                  ['Total events', summary.total_events],
-                  ['Unique content', summary.unique_content_count],
-                  ['Favourite genre', summary.favorite_genre ?? 'N/A'],
-                  ['Most used device', summary.most_used_device ?? 'N/A'],
-                  ['Last active', summary.last_active ? new Date(summary.last_active).toLocaleDateString() : 'Never'],
-                ].map(([label, value]) => (
-                  <div key={label} className="flex justify-between">
-                    <span className="text-gray-400">{label}</span>
-                    <span className="text-white font-medium">{String(value)}</span>
-                  </div>
-                ))}
-              </div>
+        <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+          <div className="lg:col-span-3 space-y-4">
+            {predictionError && !prediction && (
+              <ErrorBlock message={predictionError} onRetry={runAssessment} />
             )}
-
-            {prediction && (
-              <div className="pt-4 border-t border-gray-800">
-                <p className="text-xs font-semibold text-gray-400 uppercase mb-2">Recommendations</p>
-                <ul className="space-y-2">
-                  {(tips[prediction.risk_level] ?? tips.low).map((tip) => (
-                    <li key={tip} className="text-sm text-gray-300 flex gap-2">
-                      <span className="text-brand-400 shrink-0">→</span>
-                      {tip}
-                    </li>
-                  ))}
-                </ul>
-              </div>
+            {predictionError && prediction && <ErrorBlock message={predictionError} onRetry={runAssessment} />}
+            {subscriptionError && (
+              <ErrorBlock message={`${subscriptionError} Eligibility may be incomplete.`} />
+            )}
+            {status && <p className="workspace-panel text-sm font-medium text-ink">{status}</p>}
+            {showScore && (
+              <>
+                <ScorePanel prediction={prediction} score={score} live={live} legacy={legacy} />
+                <FactorList factors={factors} legacy={legacy} />
+                <Guidance items={guidance} />
+              </>
             )}
           </div>
+          <aside className="lg:col-span-2 space-y-4">
+            <section className="workspace-panel space-y-3">
+              <h2 className="section-title">Engagement used as context</h2>
+              {summaryError && <ErrorBlock message={summaryError} />}
+              {!summary && !summaryError && <p className="text-sm text-ink-soft">Engagement was not returned.</p>}
+              {summary && <SignalList summary={summary} />}
+            </section>
+          </aside>
         </div>
       )}
     </div>
+  )
+}
+
+function ScorePanel({ prediction, score, live, legacy }) {
+  const when = formatDateTime(assessmentTimestamp(prediction))
+  return (
+    <section className="workspace-panel space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs text-ink-soft">Heuristic risk score</p>
+          <p className="text-3xl font-semibold tabular-nums text-ink">
+            {score == null ? 'Unavailable' : `${score}/100`}
+          </p>
+        </div>
+        <RiskBadge level={prediction.risk_level} />
+      </div>
+      {score != null && (
+        <div
+          className="h-1.5 bg-canvas border border-line"
+          role="meter"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={score}
+          aria-label="Heuristic risk score out of 100"
+        >
+          <div className="h-full bg-plum" style={{ width: `${Math.min(100, Math.max(0, score))}%` }} />
+        </div>
+      )}
+      <p className="text-xs text-ink-soft">
+        Assessed {when ?? 'at an unknown time'}.
+        {prediction.assessed_at ? '' : ' Timestamp falls back to the original prediction time.'}
+      </p>
+      {legacy && (
+        <p className="text-sm text-ink-soft">
+          This is a legacy record. The score and risk level were stored before factor-level detail was kept.
+        </p>
+      )}
+      {live?.key === 'eligible' && (
+        <p className="text-sm text-ink">
+          Current subscription: <span className="capitalize">{live.label}{live.plan ? ` · ${live.plan}` : ''}</span>
+        </p>
+      )}
+    </section>
+  )
+}
+
+function FactorList({ factors, legacy }) {
+  return (
+    <section className="workspace-panel space-y-3">
+      <h2 className="section-title">Score factors</h2>
+      {factors == null && (
+        <p className="text-sm text-ink-soft">
+          {legacy
+            ? 'Factor detail is not available for this legacy record.'
+            : 'Factor detail was not included in the response.'}
+        </p>
+      )}
+      {factors && factors.length === 0 && (
+        <p className="text-sm text-ink-soft">No contributing factors were stored.</p>
+      )}
+      {factors && factors.length > 0 && (
+        <ul className="divide-y divide-line">
+          {factors.map((factor) => {
+            const points = contributionPoints(factor?.contribution)
+            return (
+              <li key={`${factor?.factor}-${factor?.description}`} className="py-3 flex gap-3 justify-between">
+                <div>
+                  <p className="text-sm text-ink">{riskFactorDescription(factor) || 'Description unavailable'}</p>
+                </div>
+                <p className="text-sm font-medium tabular-nums text-ink whitespace-nowrap">
+                  {points == null ? 'Unavailable' : `${points} points`}
+                </p>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      <p className="text-xs text-ink-soft">
+        Points are the contribution multiplied by 100. They are not a percentage of total risk. The final score is bounded between 0 and 100, so the points may not add up to the displayed score.
+      </p>
+    </section>
+  )
+}
+
+function Guidance({ items }) {
+  if (items.length === 0) return null
+  return (
+    <section className="workspace-panel space-y-3">
+      <h2 className="section-title">What you can do</h2>
+      <ul className="list-disc space-y-1 pl-5 text-sm text-ink">
+        {items.map((item) => <li key={item}>{item}</li>)}
+      </ul>
+    </section>
+  )
+}
+
+function SignalList({ summary }) {
+  const rows = [
+    ['Watch time', formatDuration(summary.total_watch_time_seconds) ?? 'Unavailable'],
+    ['Events', summary.total_events == null ? 'Unavailable' : String(summary.total_events)],
+    ['Unique content', summary.unique_content_count == null ? 'Unavailable' : String(summary.unique_content_count)],
+    ['Favourite genre', summary.favorite_genre || 'None recorded'],
+    ['Most used device', summary.most_used_device || 'None recorded'],
+    ['Average event duration', formatDuration(summary.avg_session_duration_seconds) ?? 'Unavailable'],
+    ['Last activity', summary.last_active ? formatDateTime(summary.last_active) : 'No previous activity recorded'],
+  ]
+  return (
+    <dl className="space-y-2">
+      {rows.map(([label, value]) => (
+        <div key={label} className="flex justify-between gap-3 text-sm">
+          <dt className="text-ink-soft">{label}</dt>
+          <dd className="text-ink text-right capitalize">{value}</dd>
+        </div>
+      ))}
+    </dl>
   )
 }
